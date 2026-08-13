@@ -96,6 +96,14 @@ namespace QuantConnect.Tests.Brokerages.InteractiveBrokers
                 InteractiveBrokersBrokerage.GetMarketForContract(contract, SecurityType.Equity));
         }
 
+        [Test]
+        public void BrusselsEquityUsesEnextBePrimaryExchange()
+        {
+            Assert.AreEqual(
+                "ENEXT.BE",
+                InteractiveBrokersBrokerage.GetPrimaryExchangeForMarket(Market.XBRU));
+        }
+
         [TestCase("BM", Market.XMAD)]
         [TestCase("SBF", Market.XPAR)]
         public void IncomingDuplicateTickerPreservesPrimaryVenue(
@@ -258,7 +266,7 @@ namespace QuantConnect.Tests.Brokerages.InteractiveBrokers
         private static IEnumerable<TestCaseData> EuropeanEquityMarkets()
         {
             yield return new TestCaseData(Market.XAMS, "AEB");
-            yield return new TestCaseData(Market.XBRU, "ENEXT");
+            yield return new TestCaseData(Market.XBRU, "ENEXT.BE");
             yield return new TestCaseData(Market.XETR, "IBIS");
             yield return new TestCaseData(Market.XHEL, "HEX");
             yield return new TestCaseData(Market.XMAD, "BM");

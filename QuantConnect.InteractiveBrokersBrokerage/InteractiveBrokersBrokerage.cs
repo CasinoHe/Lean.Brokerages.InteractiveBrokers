@@ -73,7 +73,7 @@ namespace QuantConnect.Brokerages.InteractiveBrokers
                 [Market.XETR] = "IBIS",
                 [Market.XPAR] = "SBF",
                 [Market.XAMS] = "AEB",
-                [Market.XBRU] = "ENEXT",
+                [Market.XBRU] = "ENEXT.BE",
                 [Market.XMIL] = "BVME",
                 [Market.XMAD] = "BM",
                 [Market.XHEL] = "HEX"
@@ -1914,7 +1914,7 @@ namespace QuantConnect.Brokerages.InteractiveBrokers
                 item => item.Value,
                 item => item.Key,
                 StringComparer.OrdinalIgnoreCase);
-            marketsByPrimaryExchange["ENEXT.BE"] = Market.XBRU;
+            marketsByPrimaryExchange["ENEXT"] = Market.XBRU;
             return marketsByPrimaryExchange;
         }
 
