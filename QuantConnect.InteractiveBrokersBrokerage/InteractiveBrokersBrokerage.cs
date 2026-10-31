@@ -4999,17 +4999,14 @@ namespace QuantConnect.Brokerages.InteractiveBrokers
             // We need to check this before creating the contract below, which could trigger an IB request that would fail for expired contracts and kill the algorithm
             if (request.Symbol.ID.SecurityType.IsOption() || request.Symbol.ID.SecurityType == SecurityType.Future)
             {
-                var localNow = DateTime.UtcNow.ConvertFromUtc(request.ExchangeHours.TimeZone);
+                var utcNow = DateTime.UtcNow;
+                var localNow = utcNow.ConvertFromUtc(request.ExchangeHours.TimeZone);
                 // EOD of the expiration for options
                 var historicalLimitDate = request.Symbol.ID.Date.AddDays(1);
-
-                if (request.Symbol.ID.SecurityType == SecurityType.Future)
-                {
-                    // Expired futures data older than two years counting from the future's expiration date.
-                    historicalLimitDate = request.Symbol.ID.Date.AddYears(2);
-                }
-
-                if (localNow > historicalLimitDate)
+                var unavailable = request.Symbol.ID.SecurityType == SecurityType.Future
+                    ? IsFuturesHistoryUnavailable(request.Symbol, utcNow, request.ExchangeHours.TimeZone)
+                    : localNow > historicalLimitDate;
+                if (unavailable)
                 {
                     if (!_historyExpiredAssetWarning)
                     {
@@ -5019,7 +5016,7 @@ namespace QuantConnect.Brokerages.InteractiveBrokers
                         OnMessage(new BrokerageMessageEvent(BrokerageMessageType.Warning, "GetHistoryExpired", message));
                         _historyExpiredAssetWarning = true;
                     }
-                    Log.Trace($"InteractiveBrokersBrokerage::GetHistory(): Skip request of expired asset: {request.Symbol.Value}. {localNow} > {historicalLimitDate}");
+                    Log.Trace($"InteractiveBrokersBrokerage::GetHistory(): Skip request of expired asset: {request.Symbol.Value} at {utcNow} UTC under its history retention policy");
                     return Enumerable.Empty<BaseData>();
                 }
             }
@@ -5072,11 +5069,11 @@ namespace QuantConnect.Brokerages.InteractiveBrokers
             // See https://interactivebrokers.github.io/tws-api/historical_limitations.html
             if (request.Resolution == Resolution.Second)
             {
-                var minimumLocalStartTime = DateTime.UtcNow.ConvertFromUtc(exchangeTimeZone).AddMonths(-6);
-                if (startTimeLocal < minimumLocalStartTime)
+                var clampedStartTime = ClampSecondHistoryStartUtc(startTime, DateTime.UtcNow);
+                if (startTime < clampedStartTime)
                 {
-                    startTimeLocal = minimumLocalStartTime;
-                    startTime = startTimeLocal.ConvertFromUtc(exchangeTimeZone);
+                    startTime = clampedStartTime;
+                    startTimeLocal = startTime.ConvertFromUtc(exchangeTimeZone);
 
                     if (!_historySecondResolutionWarning)
                     {
@@ -5084,9 +5081,9 @@ namespace QuantConnect.Brokerages.InteractiveBrokers
                         _historySecondResolutionWarning = true;
                     }
 
-                    if (startTime > endTime)
+                    if (startTime >= endTime)
                     {
-                        Log.Trace($"InteractiveBrokersBrokerage::GetHistory(): Skip too old 'Resolution.Second' request {startTimeLocal} < {minimumLocalStartTime}");
+                        Log.Trace($"InteractiveBrokersBrokerage::GetHistory(): Skip too old 'Resolution.Second' request ending {endTime} <= {startTime} UTC");
                         return Enumerable.Empty<BaseData>();
                     }
                 }
@@ -5121,6 +5118,39 @@ namespace QuantConnect.Brokerages.InteractiveBrokers
             }
 
             return FilterHistory(history, request, startTimeLocal, endTimeLocal, contract);
+        }
+
+        // Compute calendar-month retention in UTC, the same coordinate as the
+        // broker request. Convert to exchange time only for the local bar filter.
+        private static DateTime ClampSecondHistoryStartUtc(DateTime startTimeUtc, DateTime utcNow)
+        {
+            var cutoff = utcNow.AddMonths(-6);
+            return startTimeUtc < cutoff ? cutoff : startTimeUtc;
+        }
+
+        private static bool IsFuturesHistoryUnavailable(Symbol symbol, DateTime utcNow, DateTimeZone exchangeTimeZone)
+        {
+            // The downloader passes the catalog's actual expiration separately:
+            // Symbol.ID.Date is computed from trading-termination rules and must
+            // remain unchanged for contract identity. This input is scoped to
+            // the current downloader invocation and exact contract ticker.
+            var configured = Config.Get("data-downloader-futures-expiration-dates");
+            if (Config.Get("data-downloader") == "BrokerageDataDownloader" && !string.IsNullOrWhiteSpace(configured))
+            {
+                var expirations = JsonConvert.DeserializeObject<Dictionary<string, string>>(configured,
+                    new JsonSerializerSettings { DateParseHandling = DateParseHandling.None });
+                var ticker = SymbolRepresentation.GenerateFutureTicker(symbol.ID.Symbol, symbol.ID.Date,
+                    doubleDigitsYear: true, includeExpirationDate: false);
+                if (expirations != null && expirations.TryGetValue(ticker, out var expiration))
+                {
+                    var date = DateTime.ParseExact(expiration, "yyyy-MM-dd", CultureInfo.InvariantCulture);
+                    // Match the request policy's complete UTC anniversary date,
+                    // including leap-day expiry, without consulting local DST.
+                    return utcNow.Date > date.AddYears(2).Date;
+                }
+            }
+            // Non-downloader callers keep the established symbol/local rule.
+            return utcNow.ConvertFromUtc(exchangeTimeZone) > symbol.ID.Date.AddYears(2);
         }
 
         private IEnumerable<BaseData> FilterHistory(
