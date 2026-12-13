@@ -473,8 +473,7 @@ namespace QuantConnect.Brokerages.InteractiveBrokers
                     return false;
                 }
 
-                IBPlaceOrder(order, true);
-                return true;
+                return IBPlaceOrder(order, true);
             }
             catch (Exception err)
             {
@@ -1689,11 +1688,11 @@ namespace QuantConnect.Brokerages.InteractiveBrokers
         /// <param name="order">The order to be placed</param>
         /// <param name="needsNewId">Set to true to generate a new order ID, false to leave it alone</param>
         /// <param name="exchange">The exchange to send the order to, defaults to "Smart" to use IB's smart routing</param>
-        private void IBPlaceOrder(Order order, bool needsNewId, string exchange = null)
+        private bool IBPlaceOrder(Order order, bool needsNewId, string exchange = null)
         {
             if (!_groupOrderCacheManager.TryGetGroupCachedOrders(order, out var orders))
             {
-                return;
+                return true;
             }
 
             // MOO/MOC require directed option orders.
@@ -1777,9 +1776,24 @@ namespace QuantConnect.Brokerages.InteractiveBrokers
                 }
                 else
                 {
-                    _pendingOrderResponse[ibOrderId] = orderSubmittedEvent = new ManualResetEventSlim(false);
                     var ibOrder = ConvertOrder(orders, contract, ibOrderId);
-                    _client.ClientSocket.placeOrder(ibOrder.OrderId, contract, ibOrder);
+                    // Contract lookup, pacing and the ID lock can all outlast the
+                    // approval LEAN gave earlier. Revalidate marked market orders
+                    // here, after those waits and before registering a response.
+                    if (TryGetOrderReference(order, out var reference))
+                    {
+                        if (needsNewId && (!IsConnected || _algorithm == null
+                            || !_algorithm.Securities.TryGetValue(order.Symbol, out var security)
+                            || !_algorithm.BrokerageModel.CanSubmitOrder(security, order, out _)))
+                        {
+                            _requestInformation.TryRemove(ibOrderId, out _);
+                            order.BrokerId.Remove(ibOrderId.ToStringInvariant());
+                            return false;
+                        }
+                        ibOrder.OrderRef = reference;
+                    }
+                    _pendingOrderResponse[ibOrderId] = orderSubmittedEvent = new ManualResetEventSlim(false);
+                    _client.PlaceOrder(contract, ibOrder);
                 }
             }
 
@@ -1820,6 +1834,23 @@ namespace QuantConnect.Brokerages.InteractiveBrokers
                     orderSubmittedEvent.DisposeSafely();
                 }
             }
+            return true;
+        }
+
+        // Only an explicit final reference token opts an order into the
+        // dispatch check. Never copy a strategy's free-form tag to IB.
+        private const string ReferencePrefix = "IBREF-";
+
+        private static bool TryGetOrderReference(Order order, out string reference)
+        {
+            reference = null;
+            if (order.Type != OrderType.Market) return false;
+            var tag = order.Tag.AsSpan();
+            var token = tag[(tag.LastIndexOf(' ') + 1)..];
+            if (!token.StartsWith(ReferencePrefix, StringComparison.Ordinal)
+                || !Guid.TryParseExact(token[ReferencePrefix.Length..], "N", out var id)) return false;
+            reference = id.ToString("N");
+            return true;
         }
 
         /// <summary>
@@ -2289,6 +2320,11 @@ namespace QuantConnect.Brokerages.InteractiveBrokers
 
             if (errorCode == 2105 || errorCode == 2103)
             {
+                if (errorCode == 2103)
+                {
+                    // A market-data farm interruption does not disconnect order routing.
+                    OnMessage(new BrokerageMessageEvent(BrokerageMessageType.Information, errorCode, errorMsg));
+                }
                 // 'connection is broken': if we haven't already let's trigger a gateway restart
                 StartGatewayRestartTask();
             }
@@ -3386,6 +3422,15 @@ namespace QuantConnect.Brokerages.InteractiveBrokers
             else if (TryConvertOrder(ibOrder.Tif, ibOrder.GoodTillDate, ibOrder.OrderId, ibOrder.AuxPrice, ConvertOrderType(ibOrder), quantity,
                 ibOrder.LmtPrice, ibOrder.TrailStopPrice, ibOrder.TrailingPercent, contract, null, orderState, out var leanOrder))
             {
+                // reqAllOpenOrders can include other clients with the same local
+                // order number. Only return the reference in its original scope.
+                if (leanOrder.Type == OrderType.Market && ibOrder.ClientId == _clientId
+                    && (string.Equals(ibOrder.Account, _account, StringComparison.OrdinalIgnoreCase) || IsFinancialAdvisor)
+                    && Guid.TryParseExact(ibOrder.OrderRef, "N", out var id))
+                {
+                    leanOrder.ApplyUpdateOrderRequest(new UpdateOrderRequest(leanOrder.Time, leanOrder.Id,
+                        new UpdateOrderFields { Tag = ReferencePrefix + id.ToString("N") }));
+                }
                 result.Add(leanOrder);
             }
 

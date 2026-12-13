@@ -227,6 +227,10 @@ namespace QuantConnect.Brokerages.InteractiveBrokers.Client
         /// </summary>
         public virtual bool Connected => ClientSocket.IsConnected();
 
+        /// <summary>Transmits a prepared order to the current TWS connection.</summary>
+        public virtual void PlaceOrder(Contract contract, IBApi.Order order) =>
+            ClientSocket.placeOrder(order.OrderId, contract, order);
+
         /// <summary>
         /// Gets the instance of <see cref="EClientSocket"/> to access IB API methods
         /// </summary>
