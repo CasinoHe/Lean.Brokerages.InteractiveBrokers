@@ -149,6 +149,7 @@ namespace QuantConnect.Brokerages.InteractiveBrokers
         private string _host;
         private IAlgorithm _algorithm;
         private bool _loadExistingHoldings;
+        private bool _readPositionsOnDemand;
         private IOrderProvider _orderProvider;
         private IMapFileProvider _mapFileProvider;
         private IDataAggregator _aggregator;
@@ -814,16 +815,56 @@ namespace QuantConnect.Brokerages.InteractiveBrokers
         /// <returns>The current holdings from the account</returns>
         public override List<Holding> GetAccountHoldings()
         {
+            if (_readPositionsOnDemand)
+            {
+                if (!IsConnected)
+                {
+                    throw new InvalidOperationException("Cannot refresh positions while IB is disconnected.");
+                }
+                CheckRateLimiting();
+                var scope = IsFinancialAdvisor ? _financialAdvisorsGroupFilter ?? string.Empty : _account;
+                var rows = _client.ReadPositions(GetNextId(), scope, TimeSpan.FromSeconds(5));
+                var current = new Dictionary<Symbol, InteractiveBrokersAccountData.MergedHoldings>();
+                foreach (var row in rows)
+                {
+                    if (!IsFinancialAdvisor && !string.Equals(row.Account, _account, StringComparison.OrdinalIgnoreCase))
+                    {
+                        throw new InvalidOperationException("IB returned positions for a different account.");
+                    }
+                    if (row.Quantity == 0m) continue;
+                    var contract = row.Contract;
+                    // positionMulti may supply the listing in Exchange instead of PrimaryExch.
+                    if (contract.SecType == IB.SecurityType.Stock && string.IsNullOrEmpty(contract.PrimaryExch)
+                        && GetMarketForPrimaryExchange(contract.Exchange) != null)
+                    {
+                        contract.PrimaryExch = contract.Exchange;
+                    }
+                    var holding = CreateHolding(contract, row.Quantity, row.AverageCost, 0);
+                    MergeHolding(current, holding, row.Account);
+                }
+                return ActiveHoldings(current.Values);
+            }
+
             if (!IsConnected)
             {
                 Log.Trace("InteractiveBrokersBrokerage.GetAccountHoldings(): not connected, connecting now");
                 Connect();
             }
 
+            var startup = ActiveHoldings(_accountData.AccountHoldings.Values);
+            // The startup cache is frozen after setup. Later explicit reads require
+            // fresh positions, without enabling continuous portfolio processing.
+            _readPositionsOnDemand = _loadExistingHoldings;
+            _loadExistingHoldings = false;
+            return startup;
+        }
+
+        private List<Holding> ActiveHoldings(IEnumerable<InteractiveBrokersAccountData.MergedHoldings> source)
+        {
             var utcNow = DateTime.UtcNow;
             var holdings = new List<Holding>();
 
-            foreach (var kvp in _accountData.AccountHoldings.Values)
+            foreach (var kvp in source)
             {
                 var holding = ObjectActivator.Clone(kvp.Holding);
 
@@ -843,9 +884,6 @@ namespace QuantConnect.Brokerages.InteractiveBrokers
                     holdings.Add(holding);
                 }
             }
-
-            // Prevent holdings calculation every time we receive portfolio updates from IB
-            _loadExistingHoldings = false;
 
             return holdings;
         }
@@ -4110,23 +4148,26 @@ namespace QuantConnect.Brokerages.InteractiveBrokers
         /// <summary>
         /// Creates a holding object from the UpdatePortfolioEventArgs
         /// </summary>
-        private Holding CreateHolding(IB.UpdatePortfolioEventArgs e)
+        private Holding CreateHolding(IB.UpdatePortfolioEventArgs e) =>
+            CreateHolding(e.Contract, e.Position, e.AverageCost, e.MarketPrice);
+
+        private Holding CreateHolding(Contract contract, decimal position, double averageCost, double marketPrice)
         {
-            var symbol = MapSymbol(e.Contract);
+            var symbol = MapSymbol(contract);
 
             var currencySymbol = Currencies.GetCurrencySymbol(
-                e.Contract.Currency ??
+                contract.Currency ??
                 _symbolPropertiesDatabase.GetSymbolProperties(symbol.ID.Market, symbol, symbol.SecurityType, Currencies.USD).QuoteCurrency);
 
-            var multiplier = e.Contract.Multiplier.ConvertInvariant<decimal>();
+            var multiplier = contract.Multiplier.ConvertInvariant<decimal>();
             if (multiplier == 0m) multiplier = 1m;
 
             return new Holding
             {
                 Symbol = symbol,
-                Quantity = e.Position,
-                AveragePrice = Convert.ToDecimal(e.AverageCost) / multiplier,
-                MarketPrice = Convert.ToDecimal(e.MarketPrice),
+                Quantity = position,
+                AveragePrice = Convert.ToDecimal(averageCost) / multiplier,
+                MarketPrice = Convert.ToDecimal(marketPrice),
                 CurrencySymbol = currencySymbol
             };
         }

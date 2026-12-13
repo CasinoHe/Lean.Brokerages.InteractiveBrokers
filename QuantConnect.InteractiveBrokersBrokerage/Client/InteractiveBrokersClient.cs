@@ -14,6 +14,9 @@
 */
 
 using System;
+using System.Collections.Concurrent;
+using System.Linq;
+using System.Threading.Tasks;
 using IBApi;
 
 namespace QuantConnect.Brokerages.InteractiveBrokers.Client
@@ -23,6 +26,38 @@ namespace QuantConnect.Brokerages.InteractiveBrokers.Client
     /// </summary>
     public class InteractiveBrokersClient : DefaultEWrapper, IDisposable
     {
+        internal sealed record AccountPosition(string Account, Contract Contract, decimal Quantity, double AverageCost);
+
+        private sealed class PositionQuery
+        {
+            public readonly ConcurrentDictionary<(string Account, int ContractId), AccountPosition> Rows = new();
+            public readonly TaskCompletionSource<AccountPosition[]> Completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        }
+
+        private readonly ConcurrentDictionary<int, PositionQuery> _positionQueries = new();
+
+        // A reconnect needs a complete, current snapshot. Keep this short-lived
+        // subscription separate from FA updates and never accept a partial result.
+        internal AccountPosition[] ReadPositions(int requestId, string account, TimeSpan timeout)
+        {
+            var query = new PositionQuery();
+            if (!_positionQueries.TryAdd(requestId, query))
+            {
+                throw new InvalidOperationException("Duplicate position request.");
+            }
+
+            try
+            {
+                RequestPositionsMulti(requestId, account);
+                return query.Completion.Task.WaitAsync(timeout).GetAwaiter().GetResult();
+            }
+            finally
+            {
+                _positionQueries.TryRemove(requestId, out _);
+                CancelPositionsMulti(requestId);
+            }
+        }
+
         #region Event Declarations
 
         /// <summary>
@@ -190,7 +225,7 @@ namespace QuantConnect.Brokerages.InteractiveBrokers.Client
         /// <summary>
         /// Returns true if we're currently connected to the broker
         /// </summary>
-        public bool Connected => ClientSocket.IsConnected();
+        public virtual bool Connected => ClientSocket.IsConnected();
 
         /// <summary>
         /// Gets the instance of <see cref="EClientSocket"/> to access IB API methods
@@ -249,6 +284,11 @@ namespace QuantConnect.Brokerages.InteractiveBrokers.Client
         /// <param name="advancedOrderRejectJson">Advanced order reject description in json format</param>
         public override void error(int id, long errorTime, int errorCode, string errorMsg, string advancedOrderRejectJson)
         {
+            if (_positionQueries.TryGetValue(id, out var query))
+            {
+                query.Completion.TrySetException(new InvalidOperationException($"IB position request failed with error {errorCode}."));
+                return;
+            }
             OnError(new ErrorEventArgs(id, errorTime, errorCode, errorMsg));
         }
 
@@ -335,7 +375,7 @@ namespace QuantConnect.Brokerages.InteractiveBrokers.Client
         /// <param name="financialAdvisorsGroupFilter">
         /// The FA group name to filter accounts. Pass an empty string to request positions for all accessible accounts.
         /// </param>
-        public void RequestPositionsMulti(int requestId, string financialAdvisorsGroupFilter)
+        public virtual void RequestPositionsMulti(int requestId, string financialAdvisorsGroupFilter)
         {
             ClientSocket.reqPositionsMulti(requestId, financialAdvisorsGroupFilter, modelCode: string.Empty);
         }
@@ -344,7 +384,7 @@ namespace QuantConnect.Brokerages.InteractiveBrokers.Client
         /// Cancels a previously sent positions multi request.
         /// </summary>
         /// <param name="requestId">The request identifier that was used to start the position request.</param>
-        public void CancelPositionsMulti(int requestId)
+        public virtual void CancelPositionsMulti(int requestId)
         {
             ClientSocket.cancelPositionsMulti(requestId);
         }
@@ -392,6 +432,16 @@ namespace QuantConnect.Brokerages.InteractiveBrokers.Client
         /// <param name="averageCost">The average cost of the position.</param>
         public override void positionMulti(int requestId, string account, string modelCode, Contract contract, decimal position, double averageCost)
         {
+            if (_positionQueries.TryGetValue(requestId, out var query))
+            {
+                if (contract == null || contract.ConId <= 0 || string.IsNullOrWhiteSpace(account))
+                {
+                    query.Completion.TrySetException(new InvalidOperationException("Incomplete IB position identity."));
+                    return;
+                }
+                query.Rows[(account, contract.ConId)] = new AccountPosition(account, contract, position, averageCost);
+                return;
+            }
             var positionValue = Convert.ToInt32(position);
             OnUpdatePortfolio(new UpdatePortfolioEventArgs(contract, positionValue, 0, 0, averageCost, 0, 0, account));
         }
@@ -402,6 +452,11 @@ namespace QuantConnect.Brokerages.InteractiveBrokers.Client
         /// <param name="requestId">The identifier of the originating position request.</param>
         public override void positionMultiEnd(int requestId)
         {
+            if (_positionQueries.TryGetValue(requestId, out var query))
+            {
+                query.Completion.TrySetResult(query.Rows.Values.ToArray());
+                return;
+            }
             OnPositionMultiEnd(requestId);
         }
 
