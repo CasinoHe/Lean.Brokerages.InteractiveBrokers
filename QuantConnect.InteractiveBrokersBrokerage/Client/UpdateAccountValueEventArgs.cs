@@ -42,15 +42,19 @@ namespace QuantConnect.Brokerages.InteractiveBrokers.Client
         /// </summary>
         public string AccountName { get; }
 
+        /// <summary>Subscription ID for accountUpdateMulti, absent on legacy account updates.</summary>
+        public int? RequestId { get; }
+
         /// <summary>
         /// Initializes a new instance of the <see cref="UpdateAccountValueEventArgs"/> class
         /// </summary>
-        public UpdateAccountValueEventArgs(string key, string value, string currency, string accountName)
+        public UpdateAccountValueEventArgs(string key, string value, string currency, string accountName, int? requestId = null)
         {
             Key = key;
             Value = value;
             Currency = currency;
             AccountName = accountName;
+            RequestId = requestId;
         }
     }
 }

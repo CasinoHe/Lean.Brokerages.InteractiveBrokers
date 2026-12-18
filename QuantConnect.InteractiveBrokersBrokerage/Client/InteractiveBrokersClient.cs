@@ -227,6 +227,17 @@ namespace QuantConnect.Brokerages.InteractiveBrokers.Client
         /// </summary>
         public virtual bool Connected => ClientSocket.IsConnected();
 
+        /// <summary>Requests the current client's orders or the complete open-order snapshot.</summary>
+        public virtual void RequestOpenOrders(bool all)
+        {
+            if (all) ClientSocket.reqAllOpenOrders();
+            else ClientSocket.reqOpenOrders();
+        }
+
+        /// <summary>Requests historical executions through the already-connected socket.</summary>
+        public virtual void RequestExecutions(int requestId, ExecutionFilter filter) =>
+            ClientSocket.reqExecutions(requestId, filter);
+
         /// <summary>Transmits a prepared order to the current TWS connection.</summary>
         public virtual void PlaceOrder(Contract contract, IBApi.Order order) =>
             ClientSocket.placeOrder(order.OrderId, contract, order);
@@ -366,7 +377,7 @@ namespace QuantConnect.Brokerages.InteractiveBrokers.Client
         /// <param name="financialAdvisorsGroupFilter">
         /// The FA group name to filter accounts. Pass an empty string to request updates for all accessible accounts.
         /// </param>
-        public void RequestAccountUpdatesMulti(int requestId, string financialAdvisorsGroupFilter)
+        public virtual void RequestAccountUpdatesMulti(int requestId, string financialAdvisorsGroupFilter)
         {
             ClientSocket.reqAccountUpdatesMulti(requestId, financialAdvisorsGroupFilter, modelCode: string.Empty, ledgerAndNLV: true);
         }
@@ -397,7 +408,7 @@ namespace QuantConnect.Brokerages.InteractiveBrokers.Client
         /// Cancels a previously sent account updates multi request.
         /// </summary>
         /// <param name="requestId">The request identifier that was used to start the account update request.</param>
-        public void CancelAccountUpdatesMulti(int requestId)
+        public virtual void CancelAccountUpdatesMulti(int requestId)
         {
             ClientSocket.cancelAccountUpdatesMulti(requestId);
         }
@@ -413,7 +424,7 @@ namespace QuantConnect.Brokerages.InteractiveBrokers.Client
         /// <param name="currency">The currency in which the parameter value is denominated.</param>
         public override void accountUpdateMulti(int requestId, string account, string modelCode, string key, string value, string currency)
         {
-            OnAccountUpdateMulti(new UpdateAccountValueEventArgs(key, value, currency, account));
+            OnAccountUpdateMulti(new UpdateAccountValueEventArgs(key, value, currency, account, requestId));
         }
 
         /// <summary>
