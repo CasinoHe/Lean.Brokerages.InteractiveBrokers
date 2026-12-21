@@ -234,10 +234,6 @@ namespace QuantConnect.Brokerages.InteractiveBrokers.Client
             else ClientSocket.reqOpenOrders();
         }
 
-        /// <summary>Requests historical executions through the already-connected socket.</summary>
-        public virtual void RequestExecutions(int requestId, ExecutionFilter filter) =>
-            ClientSocket.reqExecutions(requestId, filter);
-
         /// <summary>Transmits a prepared order to the current TWS connection.</summary>
         public virtual void PlaceOrder(Contract contract, IBApi.Order order) =>
             ClientSocket.placeOrder(order.OrderId, contract, order);

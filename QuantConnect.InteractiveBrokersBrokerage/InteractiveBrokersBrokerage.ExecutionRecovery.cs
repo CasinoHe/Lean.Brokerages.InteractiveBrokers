@@ -18,7 +18,6 @@ using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
-using System.Threading;
 using System.Threading.Tasks;
 using IBApi;
 using QuantConnect.Interfaces;
@@ -32,31 +31,35 @@ namespace QuantConnect.Brokerages.InteractiveBrokers
     public sealed partial class InteractiveBrokersBrokerage
     {
         private volatile bool _equityRecovery;
-        private sealed record ExecutionRequest(int Id, Dictionary<int, int> Tickets, CancellationToken Token);
-        private ExecutionRequest _executionRequest;
 
-        // Only the IB reader handles executions and commissions. The recovery
-        // worker requests reports, never books a fill on a second thread.
+        // After startup only the IB reader handles executions and commissions.
         private sealed class ExecutionProgress
         {
             public decimal Booked;
             public bool WarningSent;
-            public readonly Dictionary<decimal, PendingFillEvent> Ready = new();
-            public readonly HashSet<decimal> Cumulative = new();
+            public readonly Dictionary<string, (string Id, decimal Shares)> LiveReports = new(StringComparer.Ordinal);
         }
 
         private readonly Dictionary<int, ExecutionProgress> _equityProgress = new();
-        private readonly HashSet<string> _processedEquityReports = new(StringComparer.Ordinal);
         private readonly ConcurrentDictionary<int, decimal> _expectedEquityFills = new();
+        private readonly ConcurrentDictionary<Symbol, byte> _disputedPositions = new();
         private readonly Dictionary<int, (long PermanentId, int ContractId)> _importedIdentities = new();
         private volatile bool _orderHandlerReady;
-        private int _startupExecutions;
+        private readonly List<EventArgs> _startupReports = new();
+
+        private int StartupReportCount
+        {
+            get { lock (_startupReports) return _startupReports.Count; }
+        }
 
         /// <inheritdoc/>
-        public bool HasPendingEquityExecutions => Volatile.Read(ref _startupExecutions) != 0 || !_expectedEquityFills.IsEmpty;
+        public bool HasPendingEquityExecutions => StartupReportCount != 0 || !_expectedEquityFills.IsEmpty;
 
         /// <inheritdoc/>
         public bool IsEquityExecutionPending(int orderId) => _expectedEquityFills.ContainsKey(orderId);
+
+        /// <inheritdoc/>
+        public bool IsEquityPositionDisputed(Symbol symbol) => _disputedPositions.ContainsKey(symbol);
 
         /// <inheritdoc/>
         public bool StartupCashVerified { get; private set; } = true;
@@ -69,16 +72,14 @@ namespace QuantConnect.Brokerages.InteractiveBrokers
             // Bracket both balance reads when there are working equity orders.
             for (var attempt = 0; ; attempt++)
             {
-                var before = Volatile.Read(ref _startupExecutions);
+                var before = StartupReportCount;
                 var orders = GetOpenOrders();
                 var positions = GetAccountHoldings();
                 var working = orders.Any(o => o.SecurityType == SecurityType.Equity);
-                if (before == Volatile.Read(ref _startupExecutions))
+                if (before == StartupReportCount)
                 {
-                    var cash = working || attempt > 0 || before > 0 || positions.Any(h => h.Type == SecurityType.Equity)
-                        ? ReadStartupCash() : GetCashBalance();
-                    if ((!working || SameWorkingOrders(orders, GetOpenOrders()))
-                        && Interlocked.CompareExchange(ref _startupExecutions, 0, before) == before)
+                    var cash = ReadStartupCash();
+                    if ((!working || SameWorkingOrders(orders, GetOpenOrders())) && ConfirmStartupSnapshot(before))
                         return new BrokerageAccountSnapshot(orders, positions, cash);
                 }
                 if (attempt == 0) continue;
@@ -92,6 +93,18 @@ namespace QuantConnect.Brokerages.InteractiveBrokers
                 OnMessage(new BrokerageMessageEvent(BrokerageMessageType.Warning, "StartupActivity",
                     "Executions crossed both startup reads. Verify working equity orders and cash at IB."));
                 return new BrokerageAccountSnapshot(orders, positions, GetCashBalance());
+            }
+        }
+
+        // Clear only reports already covered by the imported balances. A report
+        // crossing the snapshot requires a fresh read before choosing a baseline.
+        private bool ConfirmStartupSnapshot(int before)
+        {
+            lock (_startupReports)
+            {
+                if (_startupReports.Count != before) return false;
+                _startupReports.Clear();
+                return true;
             }
         }
 
@@ -150,9 +163,20 @@ namespace QuantConnect.Brokerages.InteractiveBrokers
         {
             if (_algorithm?.BrokerageModel is not IEquityExecutionRecoveryClient client) return;
             _equityRecovery = true;
-            _orderHandlerReady = true;
+            // LEAN imports tickets and balances before subscribing to order events.
+            // Deliver only live reports received since that snapshot, exactly once.
+            lock (_startupReports)
+            {
+                foreach (var report in _startupReports)
+                {
+                    // A later disconnect cannot invalidate an accepted fill or cancellation.
+                    if (report is IB.ExecutionDetailsEventArgs fill) DeliverExecutionDetails(fill, receivedAtStartup: true);
+                    else if (report is IB.OrderStatusEventArgs status) DeliverOrderStatus(status, receivedAtStartup: true);
+                }
+                _orderHandlerReady = true;
+            }
             client.AttachExecutionRecovery(this);
-            Interlocked.Exchange(ref _startupExecutions, 0);
+            lock (_startupReports) _startupReports.Clear();
         }
 
         // IB can report a SMART stock with no primary exchange. The symbol alone
@@ -214,85 +238,39 @@ namespace QuantConnect.Brokerages.InteractiveBrokers
         // an unsettled transaction, never as an instruction to book a fill.
         private void ExpectExecution(Order order, decimal cumulative)
         {
-            if (!_orderHandlerReady || order.Symbol.SecurityType != SecurityType.Equity
+            if (order.Symbol.SecurityType != SecurityType.Equity || IsEquityPositionDisputed(order.Symbol)
                 || order.BrokerProgress?.CanCancel == false || cumulative <= Progress(order).Booked) return;
             if (!_expectedEquityFills.TryGetValue(order.Id, out var previous) || cumulative > previous)
                 _expectedEquityFills[order.Id] = cumulative;
         }
 
-        /// <inheritdoc/>
-        public void RecoverEquityExecutions(IReadOnlyList<Order> orders, CancellationToken cancellationToken)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            if (!_orderHandlerReady || !IsConnected)
-                throw new InvalidOperationException("The active account is unavailable for execution recovery.");
-
-            var tickets = orders.Where(o => o.Symbol.SecurityType == SecurityType.Equity
-                    && o.BrokerId.Count == 1 && o.BrokerProgress?.CanCancel != false)
-                .ToDictionary(o => int.Parse(o.BrokerId[0]), o => o.Id);
-            if (tickets.Count == 0) return;
-
-            var id = GetNextId();
-            var request = new ExecutionRequest(id, tickets, cancellationToken);
-            if (Interlocked.CompareExchange(ref _executionRequest, request, null) != null)
-                throw new InvalidOperationException("Execution recovery is already in progress.");
-
-            var done = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-            void End(object sender, IB.RequestEndEventArgs e)
-            {
-                if (e.RequestId == id) done.TrySetResult(true);
-            }
-            void Error(object sender, IB.ErrorEventArgs e)
-            {
-                if (e.Id == id) done.TrySetResult(false);
-            }
-            _client.ExecutionDetailsEnd += End;
-            _client.Error += Error;
-            try
-            {
-                CheckRateLimiting();
-                cancellationToken.ThrowIfCancellationRequested();
-                _client.RequestExecutions(id, new ExecutionFilter
-                {
-                    AcctCode = _account, ClientId = _clientId, SecType = IB.SecurityType.Stock
-                });
-                if (!done.Task.Wait(TimeSpan.FromSeconds(5), cancellationToken))
-                    throw new TimeoutException("No IB execution response.");
-                if (!done.Task.Result) throw new InvalidOperationException("IB execution request failed.");
-            }
-            finally
-            {
-                Volatile.Write(ref _executionRequest, null);
-                _client.ExecutionDetailsEnd -= End;
-                _client.Error -= Error;
-            }
-        }
-
         private bool AcceptEquityExecution(IB.ExecutionDetailsEventArgs details)
         {
-            if (!_orderHandlerReady)
-            {
-                // LEAN has not subscribed to order events yet. Request history
-                // after setup instead of marking an undelivered fill as booked.
-                Interlocked.Increment(ref _startupExecutions);
-                return false;
-            }
+            // Only unsolicited reports are live fills. A separate history query
+            // must never acknowledge an order or feed the transaction handler.
             var execution = details.Execution;
-            var request = Volatile.Read(ref _executionRequest);
-            return execution.ClientId == _clientId
+            return details.RequestId < 0 && execution.ClientId == _clientId
                 && string.Equals(execution.AcctNumber, _account, StringComparison.OrdinalIgnoreCase)
-                && (details.RequestId < 0 || request != null && request.Id == details.RequestId
-                    && !request.Token.IsCancellationRequested && request.Tickets.ContainsKey(execution.OrderId));
+                && !DeferUntilHandlerReady(details);
+        }
+
+        private bool DeferUntilHandlerReady(EventArgs report)
+        {
+            if (_orderHandlerReady) return false;
+            lock (_startupReports)
+            {
+                if (_orderHandlerReady) return false;
+                // Open-order snapshots supply nonterminal status themselves.
+                if (report is not IB.OrderStatusEventArgs status
+                    || status.Status is IB.OrderStatus.Cancelled or IB.OrderStatus.ApiCancelled or IB.OrderStatus.Filled)
+                    _startupReports.Add(report);
+                return true;
+            }
         }
 
         private bool RegisterExecution(Order order, IB.ExecutionDetailsEventArgs details)
         {
             var execution = details.Execution;
-            var request = Volatile.Read(ref _executionRequest);
-            if (details.RequestId >= 0 && (request == null || request.Id != details.RequestId
-                || request.Token.IsCancellationRequested || !request.Tickets.TryGetValue(execution.OrderId, out var ticket)
-                || ticket != order.Id)) return false;
-
             if (string.IsNullOrEmpty(execution.ExecId) || execution.Shares <= 0
                 || execution.CumQty < execution.Shares || execution.CumQty > order.AbsoluteQuantity
                 || execution.Side != (order.Quantity > 0 ? "BOT" : "SLD")
@@ -306,10 +284,10 @@ namespace QuantConnect.Brokerages.InteractiveBrokers
                     || identity.ContractId != 0 && identity.ContractId != details.Contract.ConId))
                 return false;
 
-            ExpectExecution(order, execution.CumQty);
             var progress = Progress(order);
             if (order.BrokerProgress?.QuantityKnown == false)
             {
+                ExpectExecution(order, execution.CumQty);
                 if (!progress.WarningSent)
                 {
                     progress.WarningSent = true;
@@ -319,13 +297,37 @@ namespace QuantConnect.Brokerages.InteractiveBrokers
                 return false;
             }
             if (_orderExecutions.ContainsKey(execution.ExecId)) return false;
-            if (order.Status == OrderStatus.Filled || _processedEquityReports.Contains(execution.ExecId)
-                || execution.CumQty <= progress.Booked || !progress.Cumulative.Add(execution.CumQty))
+            // IB identifies a correction by changing the digits after the final
+            // period. It replaces a report, so never add its shares a second time.
+            var separator = execution.ExecId.LastIndexOf('.');
+            var key = separator > 0 ? execution.ExecId[..separator] : execution.ExecId;
+            if (progress.LiveReports.TryGetValue(key, out var previous))
             {
-                _processedEquityReports.Add(execution.ExecId);
+                if (previous.Id != execution.ExecId)
+                {
+                    var changed = previous.Shares != execution.Shares;
+                    if (changed)
+                    {
+                        _disputedPositions.TryAdd(order.Symbol, 0);
+                        // The revised status replaces the old fill. There is no
+                        // additional execution to wait for on this ticket.
+                        _expectedEquityFills.TryRemove(order.Id, out _);
+                    }
+                    OnMessage(new BrokerageMessageEvent(BrokerageMessageType.Warning, "ExecutionCorrection", changed
+                        ? $"IB corrected the filled quantity for {order.Symbol}. Verify the position and restart before sizing."
+                        : $"IB corrected a {order.Symbol} execution. Verify the price and fees."));
+                }
                 _commissionReports.TryRemove(execution.ExecId, out _);
                 return false;
             }
+            if (order.Status == OrderStatus.Filled
+                || execution.CumQty - execution.Shares < Math.Abs(order.BrokerProgress?.QuantityFilled ?? 0m))
+            {
+                _commissionReports.TryRemove(execution.ExecId, out _);
+                return false;
+            }
+            ExpectExecution(order, execution.CumQty);
+            progress.LiveReports.Add(key, (execution.ExecId, execution.Shares));
             return true;
         }
 
@@ -337,20 +339,20 @@ namespace QuantConnect.Brokerages.InteractiveBrokers
                 return;
             }
 
-            // A final fill must never close the ticket ahead of a partial
-            // whose commission or execution is still in flight.
+            // Fees can arrive out of order. Deliver each matched fill immediately,
+            // closing the ticket only when all its shares have actually been booked.
             var progress = _equityProgress[order.Id];
-            var execution = details.Execution;
-            _processedEquityReports.Add(execution.ExecId);
-            progress.Ready.Add(execution.CumQty - execution.Shares,
-                new PendingFillEvent { Order = order, ExecutionDetails = details, CommissionReport = fee });
-            while (progress.Ready.Remove(progress.Booked, out var next))
+            var booked = progress.Booked + details.Execution.Shares;
+            if (booked > order.AbsoluteQuantity)
             {
-                EmitOrderFill(next.Order, next.ExecutionDetails, next.CommissionReport);
-                progress.Booked = next.ExecutionDetails.Execution.CumQty;
-                if (_expectedEquityFills.TryGetValue(order.Id, out var expected) && progress.Booked >= expected)
-                    _expectedEquityFills.TryRemove(order.Id, out _);
+                OnMessage(new BrokerageMessageEvent(BrokerageMessageType.Warning, "ExcessFill",
+                    $"Execution exceeds the remaining quantity of {order.Symbol}. Check IB fills."));
+                return;
             }
+            EmitOrderFill(order, details, fee, bookedQuantity: booked);
+            progress.Booked = booked;
+            if (_expectedEquityFills.TryGetValue(order.Id, out var expected) && booked >= expected)
+                _expectedEquityFills.TryRemove(order.Id, out _);
         }
     }
 }
