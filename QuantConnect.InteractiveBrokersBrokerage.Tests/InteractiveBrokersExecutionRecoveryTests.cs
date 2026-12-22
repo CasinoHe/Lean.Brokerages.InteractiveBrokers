@@ -166,6 +166,66 @@ namespace QuantConnect.Tests.Brokerages.InteractiveBrokers
             Assert.IsEmpty(_events);
         }
 
+        [TestCase(0, 40)]
+        [TestCase(40, 70)]
+        [TestCase(40, 40)]
+        public void StartupPartialStatusOnlyMarksProgressBeyondTheImportedFill(int imported, int reported)
+        {
+            _client.Filled = imported;
+            var order = _broker.GetStartupAccount().Orders.Single();
+            _client.orderStatus(Id, "Submitted", reported, 100 - reported, 125, 301, 0, 125, 13, "", 0);
+            _orders.Add(order);
+            _broker.OnOrderHandlerReady();
+
+            Assert.IsTrue(_broker.StartupCashVerified);
+            Assert.AreEqual(1, _client.PositionReads);
+            Assert.AreEqual(1, _client.CashReads);
+            Assert.AreEqual(reported > imported, _model.Recovery.IsEquityExecutionPending(order.Id));
+            Assert.AreEqual(reported > imported, _model.Recovery.HasPendingEquityExecutions);
+            Assert.AreEqual(imported, order.BrokerProgress.QuantityFilled);
+            Assert.IsEmpty(_events);
+            if (reported == imported) return;
+
+            _client.Report("A.B.20.01", reported - imported, reported);
+            Assert.IsTrue(_broker.IsEquityExecutionPending(order.Id));
+            _client.Fee("A.B.20.01");
+            Assert.AreEqual(reported - imported, _events.Single().FillQuantity);
+            Assert.IsFalse(_broker.HasPendingEquityExecutions);
+        }
+
+        [Test]
+        public void StartupPartialStatusRetainsTheHighestCumulativeFillUntilBooked()
+        {
+            var order = _broker.GetStartupAccount().Orders.Single();
+            _orders.Add(order);
+            foreach (var filled in new[] { 40, 70, 70, 40 })
+                _client.orderStatus(Id, "Submitted", filled, 100 - filled, 125, 301, 0, 125, 13, "", 0);
+            _client.Report("A.B.10.01", 40, 40);
+            _client.Fee("A.B.10.01");
+            _broker.OnOrderHandlerReady();
+
+            Assert.AreEqual(40, _events.Single().FillQuantity);
+            Assert.IsTrue(_broker.IsEquityExecutionPending(order.Id));
+            _client.Report("A.B.20.01", 30, 70);
+            _client.Fee("A.B.20.01");
+            CollectionAssert.AreEqual(new[] { 40m, 30m }, _events.Select(e => e.FillQuantity));
+            Assert.IsFalse(_broker.HasPendingEquityExecutions);
+        }
+
+        [Test]
+        public void StartupPartialStatusIgnoresUnrelatedOrders()
+        {
+            var order = _broker.GetStartupAccount().Orders.Single();
+            _orders.Add(order);
+            _client.orderStatus(Id + 1, "Submitted", 40, 60, 125, 301, 0, 125, 13, "", 0);
+            _client.orderStatus(Id, "Submitted", 40, 60, 125, 301, 0, 125, 14, "", 0);
+            _client.orderStatus(Id, "Submitted", 40, 60, 125, 302, 0, 125, 13, "", 0);
+            _broker.OnOrderHandlerReady();
+
+            Assert.IsFalse(_broker.HasPendingEquityExecutions);
+            Assert.IsEmpty(_events);
+        }
+
         [Test, NonParallelizable]
         public void OpenOrderConversionDoesNotHoldTheOrderSubmissionLock()
         {

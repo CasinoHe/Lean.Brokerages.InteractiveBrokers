@@ -46,6 +46,7 @@ namespace QuantConnect.Brokerages.InteractiveBrokers
         private readonly Dictionary<int, (long PermanentId, int ContractId)> _importedIdentities = new();
         private volatile bool _orderHandlerReady;
         private readonly List<EventArgs> _startupReports = new();
+        private readonly Dictionary<(int OrderId, long PermanentId), decimal> _startupFilled = new();
 
         private int StartupReportCount
         {
@@ -167,6 +168,18 @@ namespace QuantConnect.Brokerages.InteractiveBrokers
             // Deliver only live reports received since that snapshot, exactly once.
             lock (_startupReports)
             {
+                // Compare cumulative status with the imported ticket before delivering
+                // queued fills. Only the execution and its fee can book shares.
+                foreach (var ((orderId, permanentId), filled) in _startupFilled)
+                {
+                    if (!_importedIdentities.TryGetValue(orderId, out var identity)
+                        || identity.PermanentId != 0 && identity.PermanentId != permanentId) continue;
+
+                    foreach (var order in _orderProvider.GetOrdersByBrokerageId(orderId))
+                        ExpectExecution(order, filled);
+                }
+                _startupFilled.Clear();
+
                 foreach (var report in _startupReports)
                 {
                     // A later disconnect cannot invalidate an accepted fill or cancellation.
@@ -260,10 +273,18 @@ namespace QuantConnect.Brokerages.InteractiveBrokers
             lock (_startupReports)
             {
                 if (_orderHandlerReady) return false;
-                // Open-order snapshots supply nonterminal status themselves.
                 if (report is not IB.OrderStatusEventArgs status
                     || status.Status is IB.OrderStatus.Cancelled or IB.OrderStatus.ApiCancelled or IB.OrderStatus.Filled)
+                {
                     _startupReports.Add(report);
+                }
+                else if (status.Filled > 0)
+                {
+                    // Snapshot requests also emit these statuses. Counting them as
+                    // new activity would invalidate an unchanged startup snapshot.
+                    var key = (status.OrderId, status.PermId);
+                    _startupFilled[key] = Math.Max(_startupFilled.GetValueOrDefault(key), status.Filled);
+                }
                 return true;
             }
         }
