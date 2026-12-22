@@ -17,6 +17,7 @@ using System;
 using IBApi;
 using NUnit.Framework;
 using QuantConnect.Securities;
+using QuantConnect.Securities.Future;
 using QuantConnect.Brokerages.InteractiveBrokers;
 using IB = QuantConnect.Brokerages.InteractiveBrokers.Client;
 using System.Collections.Generic;
@@ -282,8 +283,12 @@ namespace QuantConnect.Tests.Brokerages.InteractiveBrokers
             }
             else if (securityType == SecurityType.FutureOption)
             {
-                expiry = new DateTime(2025, 12, 15);
-                var fopExpiry = new DateTime(2025, 12, 05);
+                // The mapper searches today's listed 6A contracts. Next December stays
+                // within the eight listed quarters even when this December has expired.
+                var december = new DateTime(DateTime.Today.Year + 1, 12, 1);
+                var thirdWednesday = FuturesExpiryUtilityFunctions.ThirdWednesday(december);
+                expiry = thirdWednesday.AddDays(-2);
+                var fopExpiry = thirdWednesday.AddDays(-12);
                 var strike = 0.650m;
                 var underlying = Symbol.CreateFuture(leanUnderlyingTicker, Market.CME, expiry);
                 expectedLeanSymbol = Symbol.CreateOption(underlying, underlying.ID.Market, OptionStyle.American, OptionRight.Call, strike, fopExpiry);
