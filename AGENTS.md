@@ -12,6 +12,7 @@ This file applies inside `QuantConnect.InteractiveBrokersBrokerage/`. Read `../D
 - `ib-client-id` is configurable and is threaded through brokerage creation, connection, execution filtering, and order placement.
 - QuantConnect account validation is disabled by default unless explicitly enabled by config.
 - IB Gateway automation is optional and remote-gateway mode is supported. Reconnect and restart logic must not assume a local `IBAutomater` lifecycle or automatic weekly restart.
+- If `eConnect` blocks for 60 seconds the adapter logs a critical error and exits the host with code 1. Check Gateway connectivity, open orders and positions before restarting.
 
 ## Working Guidance
 
