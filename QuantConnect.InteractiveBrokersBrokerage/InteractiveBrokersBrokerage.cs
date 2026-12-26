@@ -943,6 +943,43 @@ namespace QuantConnect.Brokerages.InteractiveBrokers
             return details;
         }
 
+        // eConnect can block waiting for the server version before the callback
+        // timeouts below start. Never retry on a socket still doing that handshake.
+        internal static void ConnectWithTimeout(Action connect, TimeSpan timeout, Action<int> exit)
+        {
+            using var completed = new ManualResetEventSlim();
+            var watchdog = new Thread(() =>
+            {
+                if (completed.Wait(timeout))
+                {
+                    return;
+                }
+
+                var message = $"CRITICAL: IBKR eConnect timed out after {timeout.TotalSeconds} seconds. " +
+                    "Exiting LEAN. Check Gateway connectivity, open orders and positions before restarting.";
+                try
+                {
+                    Log.Error(message, overrideMessageFloodProtection: true);
+                    Console.Error.WriteLine(message);
+                }
+                finally
+                {
+                    exit(1);
+                }
+            }) { IsBackground = true, Name = "IBKR eConnect watchdog" };
+
+            watchdog.Start();
+            try
+            {
+                connect();
+            }
+            finally
+            {
+                completed.Set();
+                watchdog.Join();
+            }
+        }
+
         /// <summary>
         /// Connects the client to the IB gateway
         /// </summary>
@@ -1008,7 +1045,8 @@ namespace QuantConnect.Brokerages.InteractiveBrokers
 
                     // we're going to try and connect several times, if successful break
                     Log.Trace("InteractiveBrokersBrokerage.Connect(): calling _client.ClientSocket.eConnect()");
-                    _client.ClientSocket.eConnect(_host, _port, _clientId);
+                    ConnectWithTimeout(() => _client.ClientSocket.eConnect(_host, _port, _clientId),
+                        TimeSpan.FromSeconds(60), Environment.Exit);
 
                     if (!_connectEvent.WaitOne(TimeSpan.FromSeconds(15)))
                     {
