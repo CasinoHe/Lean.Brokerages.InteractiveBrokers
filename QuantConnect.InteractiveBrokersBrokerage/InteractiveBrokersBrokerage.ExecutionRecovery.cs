@@ -30,6 +30,8 @@ namespace QuantConnect.Brokerages.InteractiveBrokers
 {
     public sealed partial class InteractiveBrokersBrokerage
     {
+        // OGM requires one LEAN process per dedicated IBKR account and a stable client ID.
+        // Multiple LEAN processes controlling the same account are unsupported.
         private volatile bool _equityRecovery;
 
         // After startup only the IB reader handles executions and commissions.
@@ -224,6 +226,10 @@ namespace QuantConnect.Brokerages.InteractiveBrokers
                 && status.Filled + status.Remaining == order.AbsoluteQuantity
                 && (source.PermId == 0 || status.PermId == source.PermId))
             {
+                // An orderStatus received during the read can supersede openOrder's
+                // earlier Submitted state. A pending cancellation must not be resent.
+                if (status.Status == IB.OrderStatus.PendingCancel && !order.Status.IsClosed())
+                    order.Status = OrderStatus.CancelPending;
                 order.BrokerProgress = new BrokerageOrderProgress(Math.Sign(order.Quantity) * status.Filled,
                     status.Filled == 0 ? 0m : NormalizePriceToLean(status.AverageFillPrice, order.Symbol), canCancel);
             }

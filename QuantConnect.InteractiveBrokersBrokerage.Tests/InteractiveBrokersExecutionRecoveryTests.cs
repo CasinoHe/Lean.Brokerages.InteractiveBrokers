@@ -63,6 +63,7 @@ namespace QuantConnect.Tests.Brokerages.InteractiveBrokers
             public override void CancelPositionsMulti(int requestId) { }
             public Contract Listing { get; set; } = Stock();
             public bool SendStatus { get; set; } = true;
+            public string ReportedStatus { get; set; } = "Submitted";
             public override void RequestOpenOrders(bool all)
             {
                 if (all && WorkingOrder)
@@ -73,7 +74,7 @@ namespace QuantConnect.Tests.Brokerages.InteractiveBrokers
                         Account = "test", ClientId = Client, OrderRef = Reference, OrderId = Id
                     }, new OrderState { Status = "Submitted" });
                     if (SendStatus)
-                        orderStatus(Id, "Submitted", Filled, 100 - Filled, 125, 301, 0, 125, Client, "", 0);
+                        orderStatus(Id, ReportedStatus, Filled, 100 - Filled, 125, 301, 0, 125, Client, "", 0);
                 }
                 openOrderEnd();
             }
@@ -337,10 +338,12 @@ namespace QuantConnect.Tests.Brokerages.InteractiveBrokers
             Assert.IsFalse(_model.Recovery.HasPendingEquityExecutions);
         }
 
-        [Test]
-        public void LiveExecutionMustMatchTheClientAccountReferenceAndTicket()
+        [TestCase(false)]
+        [TestCase(true)]
+        public void LiveExecutionMustMatchTheClientAccountReferenceAndTicket(bool reconnecting)
         {
             Start();
+            if (reconnecting) _broker.HandleError(_client, new IB.ErrorEventArgs(-1, 0, 1100, "Connectivity lost"));
             _client.Report("A.B.10.01", 40, 40, client: 33);
             _client.Fee("A.B.10.01");
             _client.Report("A.B.20.01", 40, 40, account: "different");
@@ -409,6 +412,82 @@ namespace QuantConnect.Tests.Brokerages.InteractiveBrokers
             {
                 handler.Exit();
             }
+        }
+
+        [TestCase(false, false, false)]
+        [TestCase(false, true, true)]
+        [TestCase(true, false, true)]
+        [TestCase(true, true, false)]
+        public void ReconnectingBooksLiveFillsOnceAndKeepsCancellation(
+            bool gatewayInterrupted, bool feeFirst, bool cancelRemainder)
+        {
+            var handler = new BrokerageTransactionHandler();
+            _algorithm.Transactions.SetOrderProcessor(handler);
+            typeof(InteractiveBrokersBrokerage).GetField("_orderProvider", Fields).SetValue(_broker, _algorithm.Transactions);
+            var order = _broker.GetStartupAccount().Orders.Single();
+            handler.AddOpenOrder(order, _algorithm);
+            _algorithm.SetCash(100000);
+            handler.Initialize(_algorithm, _broker, new TestResultHandler());
+            try
+            {
+                var state = (InteractiveBrokersStateManager)typeof(InteractiveBrokersBrokerage)
+                    .GetField("_stateManager", Fields).GetValue(_broker);
+                state.IsConnecting = !gatewayInterrupted;
+                state.Disconnected1100Fired = gatewayInterrupted;
+                Assert.IsFalse(_broker.IsConnected);
+
+                if (feeFirst) _client.Fee("A.B.20.01");
+                _client.Report("A.B.20.01", 40, 40);
+                if (cancelRemainder)
+                    _client.orderStatus(Id, "Cancelled", 40, 0, 125, 301, 0, 125, 13, "", 0);
+                state.Reset();
+                if (!feeFirst)
+                {
+                    Assert.IsTrue(_broker.IsEquityExecutionPending(order.Id));
+                    Assert.AreEqual(0, _algorithm.Securities[order.Symbol].Holdings.Quantity);
+                    _client.Fee("A.B.20.01");
+                }
+
+                var ticket = handler.GetOrderTicket(order.Id);
+                Assert.AreEqual(40, _algorithm.Securities[order.Symbol].Holdings.Quantity);
+                Assert.AreEqual(cancelRemainder ? OrderStatus.Canceled : OrderStatus.PartiallyFilled, ticket.Status);
+                _client.Report("A.B.20.01", 40, 40);
+                _client.Fee("A.B.20.01");
+                Assert.AreEqual(40, ticket.QuantityFilled);
+                Assert.AreEqual(94998.75m, _algorithm.Portfolio.CashBook["USD"].Amount);
+                Assert.AreEqual(1, handler.OrderEvents.Count(e => e.FillQuantity != 0));
+                Assert.AreEqual(cancelRemainder ? 0 : 1, handler.GetOpenOrders().Count);
+                Assert.IsFalse(_broker.HasPendingEquityExecutions);
+            }
+            finally
+            {
+                handler.Exit();
+            }
+        }
+
+        [Test]
+        public void PendingCancellationSupersedesTheEarlierWorkingOrderInARecoveryRead()
+        {
+            Start(40);
+            _client.ReportedStatus = "PendingCancel";
+            var working = _broker.GetOpenOrders().Single();
+            Assert.AreEqual(OrderStatus.CancelPending, working.Status);
+            Assert.AreEqual(40, working.BrokerProgress.QuantityFilled);
+        }
+
+        [Test]
+        public void ReconnectingRetainsExecutionEvidenceWithoutTreatingAStatusAsAFill()
+        {
+            var order = Start();
+            _broker.HandleError(_client, new IB.ErrorEventArgs(-1, 0, 1100, "Connectivity lost"));
+            _client.orderStatus(Id, "Filled", 100, 0, 125, 301, 0, 125, 13, "", 0);
+            Assert.IsTrue(_broker.IsEquityExecutionPending(order.Id));
+            Assert.IsEmpty(_events);
+            _client.Report("A.B.30.01", 100, 100);
+            _client.Fee("A.B.30.01");
+            Assert.AreEqual(100, _events.Single().FillQuantity);
+            Assert.IsFalse(_broker.HasPendingEquityExecutions);
+            Assert.IsFalse(_broker.IsConnected);
         }
 
         [Test]

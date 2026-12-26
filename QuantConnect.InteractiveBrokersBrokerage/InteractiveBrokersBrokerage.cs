@@ -2680,12 +2680,23 @@ namespace QuantConnect.Brokerages.InteractiveBrokers
 
                 Log.Trace($"InteractiveBrokersBrokerage.HandleOrderStatusUpdates(): {update}");
 
-                if (!receivedAtStartup && !CheckIfConnected())
+                if (!receivedAtStartup && !_equityRecovery && !CheckIfConnected())
                 {
                     return;
                 }
 
                 if (!TryGetLeanOrder(update.OrderId, nameof(HandleOrderStatusUpdates), out var orders))
+                {
+                    return;
+                }
+
+                // During reconnect the reader can report fills and cancellations before
+                // account initialization completes. Only the existing equity ticket is eligible.
+                if (_equityRecovery && !receivedAtStartup && !IsConnected
+                    && (_isDisposeCalled || orders.Count != 1 || orders[0].SecurityType != SecurityType.Equity
+                        || orders[0].BrokerProgress?.CanCancel == false
+                        || _importedIdentities.TryGetValue(update.OrderId, out var identity)
+                            && identity.PermanentId != 0 && identity.PermanentId != update.PermId))
                 {
                     return;
                 }
@@ -2935,7 +2946,11 @@ namespace QuantConnect.Brokerages.InteractiveBrokers
 
                 Log.Trace("InteractiveBrokersBrokerage.HandleExecutionDetails(): " + executionDetails);
 
-                if (!receivedAtStartup && !IsConnected)
+                // A reconnect gates outbound requests. The transaction handler remains
+                // ready to pair validated live equity executions with their commissions.
+                if (!receivedAtStartup && !IsConnected
+                    && !(_equityRecovery && _orderHandlerReady && !_isDisposeCalled
+                        && executionDetails.Contract.SecType == IB.SecurityType.Stock))
                 {
                     if (_client != null)
                     {
