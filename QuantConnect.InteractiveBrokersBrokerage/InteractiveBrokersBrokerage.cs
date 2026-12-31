@@ -65,7 +65,7 @@ namespace QuantConnect.Brokerages.InteractiveBrokers
     /// The Interactive Brokers brokerage
     /// </summary>
     [BrokerageFactory(typeof(InteractiveBrokersBrokerageFactory))]
-    public sealed class InteractiveBrokersBrokerage : Brokerage, IDataQueueHandler, IDataQueueUniverseProvider
+    public sealed partial class InteractiveBrokersBrokerage : Brokerage, IDataQueueHandler, IDataQueueUniverseProvider, IEquityExecutionRecovery
     {
         private static readonly IReadOnlyDictionary<string, string> EuropeanPrimaryExchanges =
             new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
@@ -149,6 +149,7 @@ namespace QuantConnect.Brokerages.InteractiveBrokers
         private string _host;
         private IAlgorithm _algorithm;
         private bool _loadExistingHoldings;
+        private bool _readPositionsOnDemand;
         private IOrderProvider _orderProvider;
         private IMapFileProvider _mapFileProvider;
         private IDataAggregator _aggregator;
@@ -472,8 +473,7 @@ namespace QuantConnect.Brokerages.InteractiveBrokers
                     return false;
                 }
 
-                IBPlaceOrder(order, true);
-                return true;
+                return IBPlaceOrder(order, true);
             }
             catch (Exception err)
             {
@@ -658,20 +658,63 @@ namespace QuantConnect.Brokerages.InteractiveBrokers
         /// <returns>The open orders returned from IB</returns>
         public override List<Order> GetOpenOrders()
         {
+            if (_algorithm?.BrokerageModel is IEquityExecutionRecoveryClient) _equityRecovery = true;
+
             // If client 0 invokes reqOpenOrders, it will cause currently open orders placed from TWS manually to be 'bound',
             // i.e. assigned an order ID so that they can be modified or cancelled by the API client 0.
             GetOpenOrdersInternal(false);
 
             // return all open orders (including those placed from TWS, which will have a negative order id)
-            lock (_nextValidIdLocker)
-            {
-                return GetOpenOrdersInternal(true);
-            }
+            return GetOpenOrdersInternal(true);
         }
 
         private List<Order> GetOpenOrdersInternal(bool all)
         {
+            var progress = all && _equityRecovery ? new Dictionary<(int, int), IB.OrderStatusEventArgs>() : null;
+            List<(IBApi.Order Order, Contract Contract, OrderState OrderState)> orders;
+            if (all)
+            {
+                // Reserve the new ID range before allowing another submission.
+                // Contract resolution below can take a separate network round trip.
+                lock (_nextValidIdLocker) orders = RequestOpenOrders(true, progress);
+            }
+            else
+            {
+                orders = RequestOpenOrders(false, null);
+            }
+
+            // IB doesn't report the original submission time for open orders, so their timestamp is set
+            // to the time they were fetched. Warn the user once so they don't rely on it being accurate.
+            if (orders.Count > 0 && !_openOrderTimeWarningSent)
+            {
+                _openOrderTimeWarningSent = true;
+                OnMessage(new BrokerageMessageEvent(BrokerageMessageType.Warning,
+                    "OpenOrderTimeWarning",
+                    "Interactive Brokers does not provide the original submission time for open orders; their time is set to when they were fetched."));
+            }
+
+            // convert results to Lean Orders outside the eventhandler to avoid nesting requests, as conversion may request
+            // contract details
+            var result = new List<Order>();
+            foreach (var (source, contract, state) in orders)
+            {
+                if (progress != null) ResolveEquityListing(contract);
+                var converted = ConvertOrders(source, contract, state);
+                if (progress != null && contract.SecType == IB.SecurityType.Stock && converted.Count == 1)
+                {
+                    progress.TryGetValue((source.ClientId, source.OrderId), out var status);
+                    CaptureOrderProgress(converted[0], source, status, contract);
+                }
+                result.AddRange(converted);
+            }
+            return result;
+        }
+
+        private List<(IBApi.Order Order, Contract Contract, OrderState OrderState)> RequestOpenOrders(
+            bool all, Dictionary<(int, int), IB.OrderStatusEventArgs> progress)
+        {
             var orders = new List<(IBApi.Order Order, Contract Contract, OrderState OrderState)>();
+            void CaptureProgress(object sender, IB.OrderStatusEventArgs e) => progress[(e.ClientId, e.OrderId)] = e;
 
             var manualResetEvent = new ManualResetEvent(false);
 
@@ -694,7 +737,11 @@ namespace QuantConnect.Brokerages.InteractiveBrokers
                     }
 
                     // keep the IB order, contract objects and order state returned from RequestOpenOrders
-                    orders.Add((args.Order, args.Contract, args.OrderState));
+                    if (!_equityRecovery || IsFinancialAdvisor ||
+                        string.Equals(args.Order.Account, _account, StringComparison.OrdinalIgnoreCase))
+                    {
+                        orders.Add((args.Order, args.Contract, args.OrderState));
+                    }
                 }
                 catch (Exception e)
                 {
@@ -707,26 +754,22 @@ namespace QuantConnect.Brokerages.InteractiveBrokers
                 manualResetEvent.Set();
             };
 
+            bool timedOut;
+            if (progress != null) _client.OrderStatus += CaptureProgress;
             _client.OpenOrder += clientOnOpenOrder;
             _client.OpenOrderEnd += clientOnOpenOrderEnd;
-
-            CheckRateLimiting();
-
-            if (all)
+            try
             {
-                _client.ClientSocket.reqAllOpenOrders();
+                CheckRateLimiting();
+                _client.RequestOpenOrders(all);
+                timedOut = !manualResetEvent.WaitOne(15000);
             }
-            else
+            finally
             {
-                _client.ClientSocket.reqOpenOrders();
+                if (progress != null) _client.OrderStatus -= CaptureProgress;
+                _client.OpenOrder -= clientOnOpenOrder;
+                _client.OpenOrderEnd -= clientOnOpenOrderEnd;
             }
-
-            // wait for our end signal
-            var timedOut = !manualResetEvent.WaitOne(15000);
-
-            // remove our handlers
-            _client.OpenOrder -= clientOnOpenOrder;
-            _client.OpenOrderEnd -= clientOnOpenOrderEnd;
 
             if (exception != null)
             {
@@ -751,19 +794,7 @@ namespace QuantConnect.Brokerages.InteractiveBrokers
                 }
             }
 
-            // IB doesn't report the original submission time for open orders, so their timestamp is set
-            // to the time they were fetched. Warn the user once so they don't rely on it being accurate.
-            if (orders.Count > 0 && !_openOrderTimeWarningSent)
-            {
-                _openOrderTimeWarningSent = true;
-                OnMessage(new BrokerageMessageEvent(BrokerageMessageType.Warning,
-                    "OpenOrderTimeWarning",
-                    "Interactive Brokers does not provide the original submission time for open orders; their time is set to when they were fetched."));
-            }
-
-            // convert results to Lean Orders outside the eventhandler to avoid nesting requests, as conversion may request
-            // contract details
-            return orders.Select(orderContract => ConvertOrders(orderContract.Order, orderContract.Contract, orderContract.OrderState)).SelectMany(orders => orders).ToList();
+            return orders;
         }
 
         private Contract GetOpenOrderContract(int orderId)
@@ -814,16 +845,64 @@ namespace QuantConnect.Brokerages.InteractiveBrokers
         /// <returns>The current holdings from the account</returns>
         public override List<Holding> GetAccountHoldings()
         {
+            if (_equityRecovery && !_readPositionsOnDemand)
+            {
+                // The login portfolio cache may predate the imported orders.
+                // Use a fresh position read for the initial balance as well.
+                _loadExistingHoldings = false;
+                _readPositionsOnDemand = true;
+            }
+            if (_readPositionsOnDemand)
+            {
+                if (!IsConnected)
+                {
+                    throw new InvalidOperationException("Cannot refresh positions while IB is disconnected.");
+                }
+                CheckRateLimiting();
+                var scope = IsFinancialAdvisor ? _financialAdvisorsGroupFilter ?? string.Empty : _account;
+                var rows = _client.ReadPositions(GetNextId(), scope, TimeSpan.FromSeconds(5));
+                var current = new Dictionary<Symbol, InteractiveBrokersAccountData.MergedHoldings>();
+                foreach (var row in rows)
+                {
+                    if (!IsFinancialAdvisor && !string.Equals(row.Account, _account, StringComparison.OrdinalIgnoreCase))
+                    {
+                        throw new InvalidOperationException("IB returned positions for a different account.");
+                    }
+                    if (row.Quantity == 0m) continue;
+                    var contract = row.Contract;
+                    // positionMulti may supply the listing in Exchange instead of PrimaryExch.
+                    if (contract.SecType == IB.SecurityType.Stock && string.IsNullOrEmpty(contract.PrimaryExch)
+                        && GetMarketForPrimaryExchange(contract.Exchange) != null)
+                    {
+                        contract.PrimaryExch = contract.Exchange;
+                    }
+                    if (_equityRecovery) ResolveEquityListing(contract);
+                    var holding = CreateHolding(contract, row.Quantity, row.AverageCost, 0);
+                    MergeHolding(current, holding, row.Account);
+                }
+                return ActiveHoldings(current.Values);
+            }
+
             if (!IsConnected)
             {
                 Log.Trace("InteractiveBrokersBrokerage.GetAccountHoldings(): not connected, connecting now");
                 Connect();
             }
 
+            var startup = ActiveHoldings(_accountData.AccountHoldings.Values);
+            // The startup cache is frozen after setup. Later explicit reads require
+            // fresh positions, without enabling continuous portfolio processing.
+            _readPositionsOnDemand = _loadExistingHoldings;
+            _loadExistingHoldings = false;
+            return startup;
+        }
+
+        private List<Holding> ActiveHoldings(IEnumerable<InteractiveBrokersAccountData.MergedHoldings> source)
+        {
             var utcNow = DateTime.UtcNow;
             var holdings = new List<Holding>();
 
-            foreach (var kvp in _accountData.AccountHoldings.Values)
+            foreach (var kvp in source)
             {
                 var holding = ObjectActivator.Clone(kvp.Holding);
 
@@ -843,9 +922,6 @@ namespace QuantConnect.Brokerages.InteractiveBrokers
                     holdings.Add(holding);
                 }
             }
-
-            // Prevent holdings calculation every time we receive portfolio updates from IB
-            _loadExistingHoldings = false;
 
             return holdings;
         }
@@ -943,6 +1019,43 @@ namespace QuantConnect.Brokerages.InteractiveBrokers
             return details;
         }
 
+        // eConnect can block waiting for the server version before the callback
+        // timeouts below start. Never retry on a socket still doing that handshake.
+        internal static void ConnectWithTimeout(Action connect, TimeSpan timeout, Action<int> exit)
+        {
+            using var completed = new ManualResetEventSlim();
+            var watchdog = new Thread(() =>
+            {
+                if (completed.Wait(timeout))
+                {
+                    return;
+                }
+
+                var message = $"CRITICAL: IBKR eConnect timed out after {timeout.TotalSeconds} seconds. " +
+                    "Exiting LEAN. Check Gateway connectivity, open orders and positions before restarting.";
+                try
+                {
+                    Log.Error(message, overrideMessageFloodProtection: true);
+                    Console.Error.WriteLine(message);
+                }
+                finally
+                {
+                    exit(1);
+                }
+            }) { IsBackground = true, Name = "IBKR eConnect watchdog" };
+
+            watchdog.Start();
+            try
+            {
+                connect();
+            }
+            finally
+            {
+                completed.Set();
+                watchdog.Join();
+            }
+        }
+
         /// <summary>
         /// Connects the client to the IB gateway
         /// </summary>
@@ -1008,7 +1121,8 @@ namespace QuantConnect.Brokerages.InteractiveBrokers
 
                     // we're going to try and connect several times, if successful break
                     Log.Trace("InteractiveBrokersBrokerage.Connect(): calling _client.ClientSocket.eConnect()");
-                    _client.ClientSocket.eConnect(_host, _port, _clientId);
+                    ConnectWithTimeout(() => _client.ClientSocket.eConnect(_host, _port, _clientId),
+                        TimeSpan.FromSeconds(60), Environment.Exit);
 
                     if (!_connectEvent.WaitOne(TimeSpan.FromSeconds(15)))
                     {
@@ -1651,11 +1765,11 @@ namespace QuantConnect.Brokerages.InteractiveBrokers
         /// <param name="order">The order to be placed</param>
         /// <param name="needsNewId">Set to true to generate a new order ID, false to leave it alone</param>
         /// <param name="exchange">The exchange to send the order to, defaults to "Smart" to use IB's smart routing</param>
-        private void IBPlaceOrder(Order order, bool needsNewId, string exchange = null)
+        private bool IBPlaceOrder(Order order, bool needsNewId, string exchange = null)
         {
             if (!_groupOrderCacheManager.TryGetGroupCachedOrders(order, out var orders))
             {
-                return;
+                return true;
             }
 
             // MOO/MOC require directed option orders.
@@ -1739,9 +1853,24 @@ namespace QuantConnect.Brokerages.InteractiveBrokers
                 }
                 else
                 {
-                    _pendingOrderResponse[ibOrderId] = orderSubmittedEvent = new ManualResetEventSlim(false);
                     var ibOrder = ConvertOrder(orders, contract, ibOrderId);
-                    _client.ClientSocket.placeOrder(ibOrder.OrderId, contract, ibOrder);
+                    // Contract lookup, pacing and the ID lock can all outlast the
+                    // approval LEAN gave earlier. Revalidate marked market orders
+                    // here, after those waits and before registering a response.
+                    if (TryGetOrderReference(order, out var reference))
+                    {
+                        if (needsNewId && (!IsConnected || _algorithm == null
+                            || !_algorithm.Securities.TryGetValue(order.Symbol, out var security)
+                            || !_algorithm.BrokerageModel.CanSubmitOrder(security, order, out _)))
+                        {
+                            _requestInformation.TryRemove(ibOrderId, out _);
+                            order.BrokerId.Remove(ibOrderId.ToStringInvariant());
+                            return false;
+                        }
+                        ibOrder.OrderRef = reference;
+                    }
+                    _pendingOrderResponse[ibOrderId] = orderSubmittedEvent = new ManualResetEventSlim(false);
+                    _client.PlaceOrder(contract, ibOrder);
                 }
             }
 
@@ -1782,6 +1911,23 @@ namespace QuantConnect.Brokerages.InteractiveBrokers
                     orderSubmittedEvent.DisposeSafely();
                 }
             }
+            return true;
+        }
+
+        // Only an explicit final reference token opts an order into the
+        // dispatch check. Never copy a strategy's free-form tag to IB.
+        private const string ReferencePrefix = "IBREF-";
+
+        private static bool TryGetOrderReference(Order order, out string reference)
+        {
+            reference = null;
+            if (order.Type != OrderType.Market) return false;
+            var tag = order.Tag.AsSpan();
+            var token = tag[(tag.LastIndexOf(' ') + 1)..];
+            if (!token.StartsWith(ReferencePrefix, StringComparison.Ordinal)
+                || !Guid.TryParseExact(token[ReferencePrefix.Length..], "N", out var id)) return false;
+            reference = id.ToString("N");
+            return true;
         }
 
         /// <summary>
@@ -1836,6 +1982,8 @@ namespace QuantConnect.Brokerages.InteractiveBrokers
         internal static string GetUniqueKey(Contract contract)
         {
             var leanSecurityType = ConvertSecurityType(contract);
+            if (leanSecurityType == SecurityType.Equity && string.IsNullOrEmpty(contract.Symbol) && contract.ConId > 0)
+                return $"STK {contract.ConId} {contract.Currency} {contract.Exchange}";
             if (leanSecurityType == SecurityType.Equity ||
                 leanSecurityType == SecurityType.Forex ||
                 leanSecurityType == SecurityType.Cfd ||
@@ -2251,6 +2399,11 @@ namespace QuantConnect.Brokerages.InteractiveBrokers
 
             if (errorCode == 2105 || errorCode == 2103)
             {
+                if (errorCode == 2103)
+                {
+                    // A market-data farm interruption does not disconnect order routing.
+                    OnMessage(new BrokerageMessageEvent(BrokerageMessageType.Information, errorCode, errorMsg));
+                }
                 // 'connection is broken': if we haven't already let's trigger a gateway restart
                 StartGatewayRestartTask();
             }
@@ -2293,17 +2446,15 @@ namespace QuantConnect.Brokerages.InteractiveBrokers
             else if (errorCode == 1102)
             {
                 // Connectivity between IB and TWS has been restored - data maintained.
-                OnMessage(BrokerageMessageEvent.Reconnected(errorMsg));
-
                 _stateManager.Disconnected1100Fired = false;
+                OnMessage(BrokerageMessageEvent.Reconnected(errorMsg));
                 return;
             }
             else if (errorCode == 1101)
             {
                 // Connectivity between IB and TWS has been restored - data lost.
-                OnMessage(BrokerageMessageEvent.Reconnected(errorMsg));
-
                 _stateManager.Disconnected1100Fired = false;
+                OnMessage(BrokerageMessageEvent.Reconnected(errorMsg));
 
                 RestoreDataSubscriptions();
                 return;
@@ -2401,6 +2552,11 @@ namespace QuantConnect.Brokerages.InteractiveBrokers
                 }
                 else
                 {
+                    if (_equityRecovery && errorCode == 10148 && errorMsg.Contains("state", StringComparison.OrdinalIgnoreCase)
+                        && errorMsg.Contains("Filled", StringComparison.OrdinalIgnoreCase))
+                    {
+                        foreach (var order in orders) ExpectExecution(order, order.AbsoluteQuantity);
+                    }
                     OnOrderEvents(orders.Where(order => order != null).Select(order => new OrderEvent(order, DateTime.UtcNow, OrderFee.Zero)
                     {
                         Status = OrderStatus.Invalid,
@@ -2508,6 +2664,12 @@ namespace QuantConnect.Brokerages.InteractiveBrokers
         /// </summary>
         private void HandleOrderStatusUpdates(object sender, IB.OrderStatusEventArgs update)
         {
+            if (_equityRecovery && (update.ClientId != _clientId || DeferUntilHandlerReady(update))) return;
+            DeliverOrderStatus(update);
+        }
+
+        private void DeliverOrderStatus(IB.OrderStatusEventArgs update, bool receivedAtStartup = false)
+        {
             try
             {
                 // let's unblock the waiting thread right away
@@ -2518,7 +2680,7 @@ namespace QuantConnect.Brokerages.InteractiveBrokers
 
                 Log.Trace($"InteractiveBrokersBrokerage.HandleOrderStatusUpdates(): {update}");
 
-                if (!CheckIfConnected())
+                if (!receivedAtStartup && !_equityRecovery && !CheckIfConnected())
                 {
                     return;
                 }
@@ -2528,6 +2690,21 @@ namespace QuantConnect.Brokerages.InteractiveBrokers
                     return;
                 }
 
+                // During reconnect the reader can report fills and cancellations before
+                // account initialization completes. Only the existing equity ticket is eligible.
+                if (_equityRecovery && !receivedAtStartup && !IsConnected
+                    && (_isDisposeCalled || orders.Count != 1 || orders[0].SecurityType != SecurityType.Equity
+                        || orders[0].BrokerProgress?.CanCancel == false
+                        || _importedIdentities.TryGetValue(update.OrderId, out var identity)
+                            && identity.PermanentId != 0 && identity.PermanentId != update.PermId))
+                {
+                    return;
+                }
+
+                if (_equityRecovery && update.Filled > 0)
+                {
+                    foreach (var order in orders) ExpectExecution(order, update.Filled);
+                }
                 var firstOrder = orders[0];
                 if (firstOrder is StopLimitOrder stopLimitOrder && update.Status == IB.OrderStatus.PreSubmitted && !stopLimitOrder.StopTriggered)
                 {
@@ -2747,20 +2924,33 @@ namespace QuantConnect.Brokerages.InteractiveBrokers
         /// </remarks>
         private void HandleExecutionDetails(object sender, IB.ExecutionDetailsEventArgs executionDetails)
         {
+            if (_equityRecovery && executionDetails.Contract.SecType == IB.SecurityType.Stock
+                && !AcceptEquityExecution(executionDetails)) return;
+            DeliverExecutionDetails(executionDetails);
+        }
+
+        private void DeliverExecutionDetails(IB.ExecutionDetailsEventArgs executionDetails, bool receivedAtStartup = false)
+        {
             try
             {
                 // There are not guaranteed to be orderStatus callbacks for every change in order status. For example with market orders when the order is accepted and executes immediately,
                 // there commonly will not be any corresponding orderStatus callbacks. For that reason it is recommended to monitor the IBApi.EWrapper.execDetails function in addition to
                 // IBApi.EWrapper.orderStatus. From IB API docs
                 // let's unblock the waiting thread right away
-                if (_pendingOrderResponse.TryRemove(executionDetails.Execution.OrderId, out var eventSlim))
+
+                if ((!_equityRecovery || executionDetails.RequestId < 0)
+                    && _pendingOrderResponse.TryRemove(executionDetails.Execution.OrderId, out var eventSlim))
                 {
                     eventSlim.Set();
                 }
 
                 Log.Trace("InteractiveBrokersBrokerage.HandleExecutionDetails(): " + executionDetails);
 
-                if (!IsConnected)
+                // A reconnect gates outbound requests. The transaction handler remains
+                // ready to pair validated live equity executions with their commissions.
+                if (!receivedAtStartup && !IsConnected
+                    && !(_equityRecovery && _orderHandlerReady && !_isDisposeCalled
+                        && executionDetails.Contract.SecType == IB.SecurityType.Stock))
                 {
                     if (_client != null)
                     {
@@ -2785,6 +2975,9 @@ namespace QuantConnect.Brokerages.InteractiveBrokers
                     return;
                 }
 
+                if (_equityRecovery && order.Symbol.SecurityType == SecurityType.Equity
+                    && !RegisterExecution(order, executionDetails)) return;
+
                 // For financial advisor orders, we first receive executions and commission reports for the master order,
                 // followed by executions and commission reports for all allocations.
                 // We don't want to emit fills for these allocation events,
@@ -2796,7 +2989,7 @@ namespace QuantConnect.Brokerages.InteractiveBrokers
                     if (CanEmitFill(order, executionDetails.Execution))
                     {
                         // we have both execution and commission report, emit the fill
-                        EmitOrderFill(order, executionDetails, commissionReport);
+                        EmitMatchedFill(order, executionDetails, commissionReport);
                     }
 
                     _commissionReports.TryRemove(commissionReport.ExecId, out commissionReport);
@@ -2824,6 +3017,18 @@ namespace QuantConnect.Brokerages.InteractiveBrokers
             try
             {
                 Log.Trace("InteractiveBrokersBrokerage.HandleCommissionReport(): " + e);
+                if (_equityRecovery && !_orderHandlerReady)
+                {
+                    // Serialize early fees with the handoff to the transaction handler.
+                    lock (_startupReports)
+                    {
+                        if (!_orderHandlerReady)
+                        {
+                            _commissionReports[e.CommissionReport.ExecId] = e.CommissionReport;
+                            return;
+                        }
+                    }
+                }
 
                 IB.ExecutionDetailsEventArgs executionDetails;
                 if (!_orderExecutions.TryGetValue(e.CommissionReport.ExecId, out executionDetails))
@@ -2848,7 +3053,7 @@ namespace QuantConnect.Brokerages.InteractiveBrokers
                 if (CanEmitFill(order, executionDetails.Execution))
                 {
                     // we have both execution and commission report, emit the fill
-                    EmitOrderFill(order, executionDetails, e.CommissionReport);
+                    EmitMatchedFill(order, executionDetails, e.CommissionReport);
                 }
 
                 // always remove previous execution
@@ -2959,7 +3164,8 @@ namespace QuantConnect.Brokerages.InteractiveBrokers
         /// For combo orders, it will wait until all the orders in the group have filled before emitting the events.
         /// If all orders in the group are not filled within a certain time, it will emit the events for the orders that have filled so far.
         /// </summary>
-        private void EmitOrderFill(Order order, IB.ExecutionDetailsEventArgs executionDetails, CommissionAndFeesReport commissionReport, bool forceFillEmission = false)
+        private void EmitOrderFill(Order order, IB.ExecutionDetailsEventArgs executionDetails, CommissionAndFeesReport commissionReport,
+            bool forceFillEmission = false, decimal? bookedQuantity = null)
         {
             List<PendingFillEvent> pendingOrdersFillDetails = null;
 
@@ -2995,9 +3201,11 @@ namespace QuantConnect.Brokerages.InteractiveBrokers
                 var targetOrderCommissionReport = fillDetails.CommissionReport;
 
                 var absoluteQuantity = targetOrder.AbsoluteQuantity;
-                var currentQuantityFilled = Convert.ToInt32(targetOrderExecutionDetails.Execution.Shares);
-                var totalQuantityFilled = Convert.ToInt32(targetOrderExecutionDetails.Execution.CumQty);
-                var remainingQuantity = Convert.ToInt32(absoluteQuantity - totalQuantityFilled);
+                var shares = targetOrderExecutionDetails.Execution.Shares;
+                var currentQuantityFilled = bookedQuantity.HasValue ? shares : Convert.ToInt32(shares);
+                var remainingQuantity = bookedQuantity.HasValue
+                    ? absoluteQuantity - bookedQuantity.Value
+                    : Convert.ToInt32(absoluteQuantity - Convert.ToInt32(targetOrderExecutionDetails.Execution.CumQty));
                 var price = NormalizePriceToLean(targetOrderExecutionDetails.Execution.Price, targetOrder.Symbol);
                 var orderFee = new OrderFee(new CashAmount(
                     Convert.ToDecimal(targetOrderCommissionReport.CommissionAndFees),
@@ -3348,6 +3556,15 @@ namespace QuantConnect.Brokerages.InteractiveBrokers
             else if (TryConvertOrder(ibOrder.Tif, ibOrder.GoodTillDate, ibOrder.OrderId, ibOrder.AuxPrice, ConvertOrderType(ibOrder), quantity,
                 ibOrder.LmtPrice, ibOrder.TrailStopPrice, ibOrder.TrailingPercent, contract, null, orderState, out var leanOrder))
             {
+                // reqAllOpenOrders can include other clients with the same local
+                // order number. Only return the reference in its original scope.
+                if (leanOrder.Type == OrderType.Market && ibOrder.ClientId == _clientId
+                    && (string.Equals(ibOrder.Account, _account, StringComparison.OrdinalIgnoreCase) || IsFinancialAdvisor)
+                    && Guid.TryParseExact(ibOrder.OrderRef, "N", out var id))
+                {
+                    leanOrder.ApplyUpdateOrderRequest(new UpdateOrderRequest(leanOrder.Time, leanOrder.Id,
+                        new UpdateOrderFields { Tag = ReferencePrefix + id.ToString("N") }));
+                }
                 result.Add(leanOrder);
             }
 
@@ -4110,23 +4327,26 @@ namespace QuantConnect.Brokerages.InteractiveBrokers
         /// <summary>
         /// Creates a holding object from the UpdatePortfolioEventArgs
         /// </summary>
-        private Holding CreateHolding(IB.UpdatePortfolioEventArgs e)
+        private Holding CreateHolding(IB.UpdatePortfolioEventArgs e) =>
+            CreateHolding(e.Contract, e.Position, e.AverageCost, e.MarketPrice);
+
+        private Holding CreateHolding(Contract contract, decimal position, double averageCost, double marketPrice)
         {
-            var symbol = MapSymbol(e.Contract);
+            var symbol = MapSymbol(contract);
 
             var currencySymbol = Currencies.GetCurrencySymbol(
-                e.Contract.Currency ??
+                contract.Currency ??
                 _symbolPropertiesDatabase.GetSymbolProperties(symbol.ID.Market, symbol, symbol.SecurityType, Currencies.USD).QuoteCurrency);
 
-            var multiplier = e.Contract.Multiplier.ConvertInvariant<decimal>();
+            var multiplier = contract.Multiplier.ConvertInvariant<decimal>();
             if (multiplier == 0m) multiplier = 1m;
 
             return new Holding
             {
                 Symbol = symbol,
-                Quantity = e.Position,
-                AveragePrice = Convert.ToDecimal(e.AverageCost) / multiplier,
-                MarketPrice = Convert.ToDecimal(e.MarketPrice),
+                Quantity = position,
+                AveragePrice = Convert.ToDecimal(averageCost) / multiplier,
+                MarketPrice = Convert.ToDecimal(marketPrice),
                 CurrencySymbol = currencySymbol
             };
         }

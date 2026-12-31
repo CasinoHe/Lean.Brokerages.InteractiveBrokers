@@ -17,6 +17,8 @@ using System;
 using IBApi;
 using NUnit.Framework;
 using QuantConnect.Securities;
+using QuantConnect.Securities.Future;
+using QuantConnect.Securities.FutureOption;
 using QuantConnect.Brokerages.InteractiveBrokers;
 using IB = QuantConnect.Brokerages.InteractiveBrokers.Client;
 using System.Collections.Generic;
@@ -282,10 +284,11 @@ namespace QuantConnect.Tests.Brokerages.InteractiveBrokers
             }
             else if (securityType == SecurityType.FutureOption)
             {
-                expiry = new DateTime(2025, 12, 15);
-                var fopExpiry = new DateTime(2025, 12, 05);
+                // The mapper searches today's listed contracts. Use the second quarter
+                // so the option is still active even when the front future is near expiry.
+                var underlying = FuturesListings.ListedContracts(leanUnderlyingTicker, DateTime.Today)[1];
+                var fopExpiry = FuturesOptionsExpiryFunctions.GetFutureOptionExpiryFromFutureExpiry(underlying).Date;
                 var strike = 0.650m;
-                var underlying = Symbol.CreateFuture(leanUnderlyingTicker, Market.CME, expiry);
                 expectedLeanSymbol = Symbol.CreateOption(underlying, underlying.ID.Market, OptionStyle.American, OptionRight.Call, strike, fopExpiry);
 
                 resultLeanSymbol = mapper.GetLeanSymbol(ibTicker, securityType, expectedLeanSymbol.ID.Market, fopExpiry, strike, OptionRight.Call);
